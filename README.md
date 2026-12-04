@@ -1,108 +1,115 @@
 <div align="center">
 
-<img src="frontend/public/favicon.svg" width="104" height="104" alt="PATCHPILOT logo" />
+<img src="frontend/public/favicon.svg" width="112" height="112" alt="PATCHPILOT logo" />
 
 # PATCHPILOT
 
-### See the blast radius before your code ships.
+### Intelligent Codebase Analysis
 
-**An intelligent dependency graph and change-impact workspace for modern codebases.**
-
-<br />
-
-![PATCHPILOT preview](frontend/public/assets/hero-dependency-core.jpg)
+**Understand what changes before your code ships.**
 
 <br />
+
+[![Live app](https://img.shields.io/badge/Live%20app-Open-4CD7F6?style=flat-square)](https://kiro-patchpilot.netlify.app/)
+[![API](https://img.shields.io/badge/API-Online-8B5CF6?style=flat-square)](https://patchpilot-ta06.onrender.com/)
+[![Health](https://img.shields.io/badge/Health-Check-22C55E?style=flat-square)](https://patchpilot-ta06.onrender.com/api/health)
+[![License](https://img.shields.io/badge/License-MIT-D2BBFF?style=flat-square)](LICENSE)
 
 **Kiroween 2026 · Costume Contest**
 
 </div>
 
-## The idea
+## Live demo
 
-Changing one file can quietly break a chain of modules, services, and tests. Developers usually discover that blast radius only after a failed build or a painful code review.
+| Service | Link |
+| --- | --- |
+| Web app | [PATCHPILOT — Intelligent Codebase Analysis](https://kiro-patchpilot.netlify.app/) |
+| Backend API | [PATCHPILOT API](https://patchpilot-ta06.onrender.com/) |
+| API health | [`/api/health`](https://patchpilot-ta06.onrender.com/api/health) |
+| API documentation | [`/docs`](https://patchpilot-ta06.onrender.com/docs) |
+| Source code | [github.com/arifinrupom22/PATCHPILOT](https://github.com/arifinrupom22/PATCHPILOT) |
 
-PATCHPILOT makes that invisible risk visible. Upload a repository, explore its dependency graph, select a changed file, and immediately see which parts of the codebase are directly or indirectly affected.
+## What is PATCHPILOT?
 
-It is a calm, visual workspace for answering one important question:
+PATCHPILOT is a visual dependency graph and change-impact analysis workspace for modern codebases.
+
+When a developer changes one file, the real risk is rarely limited to that file. A component can affect a service, a service can affect another module, and the tests that should be run may be difficult to identify. PATCHPILOT makes that chain visible before it becomes a failed build or a difficult review.
 
 > If I change this file, what else should I worry about?
 
-## What it does
+PATCHPILOT answers that question with a safe repository scanner, an interactive dependency graph, deterministic impact analysis, test recommendations, and architecture insights.
 
-- **Maps dependencies** across TypeScript, JavaScript, JSX, TSX, and Python files.
-- **Visualizes architecture** as an interactive graph with module categories, search, filters, zoom, pan, and layout controls.
-- **Calculates change impact** using a reversed dependency graph and breadth-first traversal.
-- **Separates risk levels** into changed, direct, indirect, and test-related files.
-- **Recommends tests** based on the affected modules and their dependents.
-- **Finds architectural signals** including cycles, hotspots, high fan-in/out, and isolated files.
-- **Exports reports** as JSON for machines and styled HTML for people.
+## Core capabilities
 
-## A five-second tour
+- **Repository scanning** — upload a ZIP archive or load the built-in demo repository.
+- **Dependency graph** — visualize imports across TypeScript, JavaScript, JSX, TSX, and Python files.
+- **Interactive exploration** — search, filter, zoom, pan, change layouts, and inspect files.
+- **Change impact analysis** — identify changed, directly affected, indirectly affected, and test-related files.
+- **Test recommendations** — surface the tests most relevant to the selected change.
+- **Architecture insights** — detect circular dependencies, hotspots, fan-in/out, and isolated files.
+- **Risk scoring** — calculate an explainable score from dependency relationships and impact signals.
+- **Reports** — export machine-readable JSON and human-readable HTML reports.
 
-1. Open PATCHPILOT and choose **Explore Graph** or upload a repository ZIP.
-2. Select a file from the graph or file inspector.
-3. Choose **Analyze Change Impact**.
-4. Follow the highlighted blast radius from the changed file to its dependents.
-5. Review the recommended tests, risk score, architecture insights, or export a report.
-
-The included demo repository makes the complete flow available immediately.
-
-## Why the interface feels different
-
-The interface is intentionally designed as a dark, atmospheric developer workspace: a dependency-core hero visual, glass panels, restrained violet/cyan accents, focused navigation, and a graph that keeps the relationships at the center of the screen.
-
-The visual language is not decoration layered on top of analysis. It helps users move from overview → graph → inspector → impact → report without losing context.
-
-## How the analysis works
+## How it works
 
 ```text
 Repository ZIP
-     │
-     ▼
-Safe source scanner ──► import extraction ──► directed dependency graph
-                                                   │
-                                                   ▼
-                         reversed-graph BFS ──► impact + tests + risk
+      │
+      ▼
+Safe source scanner ──► import extraction ──► dependency graph
+                                                  │
+                                                  ▼
+                       reversed-graph BFS ──► impact + tests + risk
 ```
 
-The graph uses `A → B` to mean “A imports B”. When `B` changes, PATCHPILOT traverses the reversed graph to find the files that depend on it. Risk scoring is deterministic and explainable: direct impact, transitive impact, dependency centrality, cycles, and test coverage all contribute to the result.
+The graph uses `A → B` to mean **A imports B**. For impact analysis, PATCHPILOT traverses the reversed graph to find which files depend on the selected file.
 
-Uploaded archives are never executed. ZIP path traversal, oversized files, excessive file counts, and suspicious compression ratios are rejected before analysis.
+Uploaded source code is never executed. Archive paths, file sizes, file counts, compression ratios, and other upload boundaries are checked before analysis.
+
+## Quick demo
+
+1. Open the [live app](https://kiro-patchpilot.netlify.app/).
+2. Click **Explore Graph** to load the demo repository.
+3. Select a file from the dependency graph.
+4. Open the file inspector and choose **Analyze Change Impact**.
+5. Review the highlighted blast radius, recommended tests, risk score, and architecture insights.
+6. Use **Report** to export the analysis.
+
+You can also upload your own repository as a `.zip` file from the overview screen.
+
+## API
+
+The backend is a FastAPI service available at [patchpilot-ta06.onrender.com](https://patchpilot-ta06.onrender.com/).
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| `GET` | `/api/health` | API health and uptime |
+| `GET` | `/api/repositories` | List scanned repositories |
+| `POST` | `/api/repositories/demo` | Load the built-in demo repository |
+| `POST` | `/api/repositories/upload` | Upload and analyze a ZIP archive |
+| `GET` | `/api/repositories/{id}` | Repository metadata |
+| `GET` | `/api/repositories/{id}/graph` | Dependency graph data |
+| `GET` | `/api/repositories/{id}/files` | List repository files |
+| `POST` | `/api/repositories/{id}/impact` | Calculate change impact |
+| `GET` | `/api/repositories/{id}/insights` | Architecture insights |
+| `GET` | `/api/repositories/{id}/report` | Generate an analysis report |
+
+Interactive documentation is available at [`/docs`](https://patchpilot-ta06.onrender.com/docs).
 
 ## Built with Kiro
 
-Kiro was used throughout the build as the project’s development system—not only as a chat window.
+Kiro shaped the project from planning through implementation.
 
-### Spec-driven development
+- **Specs** defined the product requirements, user flows, graph semantics, security boundaries, impact analysis, reporting, and performance expectations.
+- **Steering documents** established the architecture, coding conventions, typed API boundaries, deterministic analysis rules, and security practices.
+- **Hooks** run a TypeScript check when frontend source files are saved, keeping feedback close to the moment a change is made.
 
-The product was structured from [`patchpilot-requirements.md`](.kiro/specs/patchpilot-requirements.md). The spec captured the user journey, graph semantics, security boundaries, impact analysis, test recommendations, reporting, performance expectations, and usability requirements before implementation.
-
-That gave the project a stable contract while the scanner, graph algorithms, API, and interface evolved together.
-
-### Steering
-
-The architecture and coding conventions in [`.kiro/steering/`](.kiro/steering/) kept implementation decisions consistent:
-
-- thin API routes with service-layer logic;
-- strict TypeScript and typed API boundaries;
-- deterministic graph semantics and risk scoring;
-- no execution of uploaded code;
-- explicit loading, error, and empty states;
-- tests around every security boundary.
-
-### Hooks
-
-The [on-save hook](.kiro/hooks/on-save.json) runs a TypeScript check whenever a frontend source file is saved. This catches type regressions while the interface is being shaped, instead of waiting until the end of a feature.
-
-### The result
-
-Kiro’s specs gave the project direction, steering gave it consistency, and hooks gave it a fast feedback loop. The final result is a working end-to-end product rather than a collection of disconnected screens.
+The project keeps these development artifacts in the root [`.kiro/`](.kiro/) directory.
 
 ## Technology
 
 - React 18, TypeScript, Vite, and Tailwind CSS
-- Cytoscape.js for graph visualization
+- Cytoscape.js for interactive dependency graphs
 - FastAPI and Python 3.11+
 - NetworkX for graph algorithms
 - Python AST and source heuristics for import extraction
@@ -118,15 +125,13 @@ Kiro’s specs gave the project direction, steering gave it consistency, and hoo
 ### Install
 
 ```bash
-git clone <your-public-repository-url>
+git clone https://github.com/arifinrupom22/PATCHPILOT.git
 cd PATCHPILOT
-
 cd frontend
 npm ci
-
 cd ../backend
 python -m venv .venv
-# Windows: .venv\Scripts\activate
+# Windows: .venv\\Scripts\\activate
 # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 ```
@@ -134,53 +139,52 @@ pip install -r requirements.txt
 ### Start
 
 ```bash
-# Terminal 1 — API
+# Terminal 1 — backend API
 cd backend
 uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 
-# Terminal 2 — workspace
+# Terminal 2 — frontend workspace
 cd frontend
 npm run dev
 ```
 
 Open `http://localhost:5173`.
 
+For a separate frontend deployment, set:
+
+```env
+VITE_API_BASE_URL=https://patchpilot-ta06.onrender.com
+```
+
 ## Validate
 
 ```bash
 cd backend
 python -m pytest tests/ -v
-
 cd ../frontend
 npm run type-check
 npm run build
 ```
 
-## Repository map
+## Repository structure
 
 ```text
-backend/app/main.py                 API application and lifecycle
-backend/app/api/routes.py           repository and analysis endpoints
-backend/app/services/scanner.py     safe archive scanning and import extraction
-backend/app/services/graph.py       graph, impact, and risk algorithms
-backend/app/services/repository.py  scan history and repository cache
-frontend/src/pages/                 workspace views
-frontend/src/components/            graph, inspector, navigation, and UI
-frontend/src/services/api.ts        typed API client
-demo-repo/                           built-in demo project
-.kiro/specs/                         product requirements
-.kiro/steering/                      architecture and coding conventions
-.kiro/hooks/                         save-time validation workflow
+backend/app/main.py                 FastAPI application and CORS
+backend/app/api/routes.py           REST API endpoints
+backend/app/services/scanner.py     Safe archive scanning
+backend/app/services/graph.py       Graph and impact algorithms
+backend/app/services/repository.py  Repository storage and cache
+frontend/src/pages/                 Workspace views
+frontend/src/components/            Graph, inspector, navigation, and UI
+frontend/src/services/api.ts        Typed API client
+demo-repo/                           Built-in demo repository
+.kiro/specs/                         Product requirements
+.kiro/steering/                      Architecture and conventions
+.kiro/hooks/                         Save-time validation workflow
 ```
 
-## Open source
+## License
 
-PATCHPILOT is released under the [MIT License](LICENSE). The repository includes its source code, assets, tests, setup instructions, and the root `.kiro` directory required to understand how the project was developed.
+PATCHPILOT is open source under the [MIT License](LICENSE).
 
-<div align="center">
-
-<br />
-
-### Make the invisible impact visible.
-
-</div>
+<div align="center">### Make the invisible impact visible.</div>
