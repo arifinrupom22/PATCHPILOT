@@ -29,7 +29,6 @@ Production-ready: **Yes, with minor cleanup**
 
 ```
 PATCHPILOT/
-├── .freebuff/              # IDE metadata (should not be committed)
 ├── .git/                   # Git repository
 ├── .kiro/                  # Kiro agent metadata (tracked)
 ├── backend/                # FastAPI Python backend

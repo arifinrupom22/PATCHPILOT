@@ -92,14 +92,121 @@ def get_graph_data(G: nx.DiGraph, file_infos: Dict[str, FileInfo]) -> GraphData:
     )
 
 
-def find_circular_dependencies(G: nx.DiGraph) -> List[List[str]]:
-    """Return all simple cycles in the dependency graph."""
+def compute_betweenness_centrality(G: nx.DiGraph) -> Dict[str, float]:
+    """
+    Compute betweenness centrality for all nodes.
+
+    This is O(VE) and expensive on large graphs. Call once per repository scan
+    and store the result in the cache rather than recomputing per impact request.
+    Returns an empty dict on failure.
+    """
     try:
-        cycles = list(nx.simple_cycles(G))
-        return cycles
+        if len(G.nodes) == 0:
+            return {}
+        return nx.betweenness_centrality(G, normalized=True)
+    except Exception as e:
+        logger.warning(f"Betweenness centrality computation failed: {e}")
+        return {}
+
+
+def find_circular_dependencies(G: nx.DiGraph, max_representative_cycles: int = 200) -> List[List[str]]:
+    """
+    Find circular dependencies using strongly connected components (SCCs).
+    
+    Returns a bounded list of representative cycle paths. Each non-trivial SCC
+    (size ≥ 2) contributes one representative cycle. Self-loops contribute one
+    cycle each. This avoids exhaustive enumeration on dense graphs.
+    
+    Args:
+        G: The dependency graph
+        max_representative_cycles: Maximum number of representative cycles to return
+        
+    Returns:
+        List of cycle paths (each cycle is a list of file IDs)
+    """
+    try:
+        representative_cycles = []
+        
+        # Find all strongly connected components
+        sccs = list(nx.strongly_connected_components(G))
+        
+        for scc in sccs:
+            if len(representative_cycles) >= max_representative_cycles:
+                break
+                
+            # Case 1: Non-trivial SCC (size ≥ 2) — extract one representative cycle
+            if len(scc) >= 2:
+                cycle = _extract_representative_cycle(G, scc)
+                if cycle:
+                    representative_cycles.append(cycle)
+            
+            # Case 2: Single-node SCC — check for self-loop
+            elif len(scc) == 1:
+                node = next(iter(scc))
+                if G.has_edge(node, node):
+                    representative_cycles.append([node])
+        
+        return representative_cycles
+        
     except Exception as e:
         logger.error(f"Error finding cycles: {e}")
         return []
+
+
+def _extract_representative_cycle(G: nx.DiGraph, scc: Set[str]) -> Optional[List[str]]:
+    """
+    Extract one representative cycle from a strongly connected component.
+
+    Uses iterative DFS within the SCC subgraph. Picks the lexicographically
+    smallest node as the starting point for determinism.
+
+    Args:
+        G: The full graph
+        scc: A set of node IDs forming a strongly connected component
+
+    Returns:
+        A cycle path as a list of node IDs, or None if extraction fails
+    """
+    if len(scc) < 2:
+        return None
+
+    # Deterministic starting node
+    start = min(scc)
+    subgraph = G.subgraph(scc)
+
+    # Iterative DFS tracking the current path
+    # Stack entries: (node, iterator_over_successors)
+    path: List[str] = []
+    path_set: Set[str] = set()
+    # visited tracks fully-explored nodes (all successors exhausted)
+    visited: Set[str] = set()
+
+    # Seed the stack
+    stack = [(start, iter(subgraph.successors(start)))]
+    path.append(start)
+    path_set.add(start)
+
+    while stack:
+        node, successors = stack[-1]
+        try:
+            neighbor = next(successors)
+            if neighbor in path_set:
+                # Found a back-edge — this is a cycle
+                cycle_start = path.index(neighbor)
+                return path[cycle_start:]
+            if neighbor not in visited:
+                path.append(neighbor)
+                path_set.add(neighbor)
+                stack.append((neighbor, iter(subgraph.successors(neighbor))))
+        except StopIteration:
+            # This node is fully explored — backtrack
+            stack.pop()
+            if path and path[-1] == node:
+                path.pop()
+                path_set.discard(node)
+            visited.add(node)
+
+    return None
 
 
 def compute_impact(G: nx.DiGraph, changed_file_id: str) -> Tuple[Dict[str, int], Dict[str, int]]:
@@ -154,6 +261,26 @@ def find_path_to_changed(G: nx.DiGraph, changed_file_id: str, dependent_file_id:
     return path
 
 
+def get_cyclic_nodes(G: nx.DiGraph) -> frozenset:
+    """
+    Return the set of all nodes that belong to a non-trivial SCC (a true cycle)
+    or have a self-loop.
+
+    This is O(V+E) and is the correct way to test cycle membership: checking
+    only representative cycle paths misses nodes that are in the SCC but not
+    on the extracted representative path.
+    """
+    cyclic: set = set()
+    for scc in nx.strongly_connected_components(G):
+        if len(scc) >= 2:
+            cyclic.update(scc)
+        elif len(scc) == 1:
+            node = next(iter(scc))
+            if G.has_edge(node, node):
+                cyclic.add(node)
+    return frozenset(cyclic)
+
+
 def compute_risk_score(
     G: nx.DiGraph,
     changed_file_id: str,
@@ -161,10 +288,12 @@ def compute_risk_score(
     transitively_affected: Dict[str, int],
     related_tests: Set[str],
     cycles: List[List[str]],
+    centrality_cache: Optional[Dict[str, float]] = None,
+    cyclic_nodes: Optional[frozenset] = None,
 ) -> Tuple[float, str]:
     """
     Deterministic risk score from transparent rules.
-    
+
     Scoring factors:
     - Number of directly affected files (weight: 2.0 per file, max 20)
     - Number of transitively affected files (weight: 0.5 per file, max 10)
@@ -172,8 +301,15 @@ def compute_risk_score(
     - In-degree of changed file (weight: 1.0 per dependent, max 10)
     - No test coverage for changed file? (+8)
     - Centrality of the changed file (weight: 10.0 for top-10% centrality)
-    
+
     Score range: 0-100. Thresholds: Low <20, Medium 20-45, High 45-70, Critical >70.
+
+    Args:
+        centrality_cache: Pre-computed betweenness centrality dict. When supplied,
+            nx.betweenness_centrality is not called, avoiding redundant O(VE) work.
+        cyclic_nodes: Pre-computed set of ALL nodes in any cyclic SCC (from
+            get_cyclic_nodes). More accurate than checking representative cycle
+            paths, which may omit nodes inside a large SCC.
     """
     score = 0.0
     reasons: List[str] = []
@@ -194,8 +330,12 @@ def compute_risk_score(
     if in_deg > 3:
         reasons.append(f"high fan-in ({in_deg} dependents)")
 
-    # Check if part of a cycle
-    in_cycle = any(changed_file_id in cycle for cycle in cycles)
+    # Check if part of a cycle — use cyclic_nodes set when available (accurate),
+    # fall back to searching representative cycle paths (may miss SCC members).
+    if cyclic_nodes is not None:
+        in_cycle = changed_file_id in cyclic_nodes
+    else:
+        in_cycle = any(changed_file_id in cycle for cycle in cycles)
     if in_cycle:
         score += 15.0
         reasons.append("part of a circular dependency")
@@ -211,10 +351,10 @@ def compute_risk_score(
         score += 8.0
         reasons.append("no test coverage detected")
 
-    # Betweenness centrality (computed on a subgraph for speed)
+    # Betweenness centrality — use pre-computed cache when available
     try:
         if len(G.nodes) > 0 and changed_file_id in G:
-            centrality = nx.betweenness_centrality(G, normalized=True)
+            centrality = centrality_cache if centrality_cache is not None else nx.betweenness_centrality(G, normalized=True)
             c_val = centrality.get(changed_file_id, 0.0)
             all_vals = sorted(centrality.values(), reverse=True)
             top10_threshold = all_vals[max(0, len(all_vals) // 10)] if all_vals else 0.0

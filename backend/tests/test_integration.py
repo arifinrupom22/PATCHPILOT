@@ -220,6 +220,34 @@ class TestIntegrationFixture:
             assert node not in direct
             assert node not in indirect
     
+    def test_absolute_python_imports_create_graph_edges(self):
+        """Absolute Python package imports must produce dependency edges and depth."""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("app/__init__.py", "")
+            zf.writestr("app/data/__init__.py", "")
+            zf.writestr("app/core.py", "VALUE = 1\n")
+            zf.writestr("app/data/database.py", "from app.core import VALUE\n")
+            zf.writestr(
+                "app/services/user_service.py",
+                "from app.data.database import Database\n",
+            )
+        scanned = scan_zip_archive(buf.getvalue())
+
+        database = scanned.get("app/data/database.py")
+        assert database is not None
+        assert "app/core.py" in database.imports
+
+        user_service = scanned.get("app/services/user_service.py")
+        assert user_service is not None
+        assert "app/data/database.py" in user_service.imports
+
+        G = build_graph(scanned)
+        assert G.has_edge("app/data/database.py", "app/core.py")
+        direct, indirect = compute_impact(G, "app/core.py")
+        assert direct.get("app/data/database.py") == 1
+        assert indirect.get("app/services/user_service.py") == 2
+
     def test_circular_dependencies_deterministic(self, dependency_graph):
         """Test that circular dependency detection is deterministic."""
         cycles1 = find_circular_dependencies(dependency_graph)

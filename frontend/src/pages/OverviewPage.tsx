@@ -46,6 +46,8 @@ function InlineHeader() {
     { id: 'graph',     label: 'Dependency Graph' },
     { id: 'inspector', label: 'File Inspector' },
     { id: 'impact',    label: 'PR Impact' },
+    { id: 'insights',  label: 'Insights' },
+    { id: 'report',    label: 'Report' },
   ];
 
   return (

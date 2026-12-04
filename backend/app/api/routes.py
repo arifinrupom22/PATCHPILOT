@@ -9,6 +9,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from ..models.schemas import (
     ErrorResponse, GraphData, HealthResponse, ImpactRequest,
@@ -16,6 +17,7 @@ from ..models.schemas import (
     ArchitectureInsights, ReportData, FileInfo,
 )
 from ..services import repository as repo_svc
+from ..services.scanner import MAX_UPLOAD_BODY
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -43,12 +45,35 @@ async def upload_repository(file: UploadFile = File(...)):
     if not file.filename.endswith(".zip"):
         raise HTTPException(status_code=400, detail="Only ZIP archives are supported")
 
-    content = await file.read()
+    # Stream the upload body in bounded chunks so that an oversized body is
+    # rejected without buffering the whole thing into memory first.
+    # We read up to MAX_UPLOAD_BODY bytes; if there is any data beyond that
+    # limit the request is rejected — regardless of Content-Length.
+    _CHUNK_SIZE = 64 * 1024  # 64 KB
+    chunks: list[bytes] = []
+    total_read = 0
+    while True:
+        chunk = await file.read(_CHUNK_SIZE)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > MAX_UPLOAD_BODY:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"Upload exceeds the maximum allowed size of "
+                    f"{MAX_UPLOAD_BODY // (1024 * 1024)} MB"
+                ),
+            )
+        chunks.append(chunk)
+
+    content = b"".join(chunks)
     if len(content) == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
     try:
-        info = repo_svc.process_zip_upload(content, file.filename)
+        # Offload CPU-bound scan + graph build to a thread so the event loop stays free
+        info = await run_in_threadpool(repo_svc.process_zip_upload, content, file.filename)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
@@ -61,7 +86,7 @@ async def upload_repository(file: UploadFile = File(...)):
 @router.post("/repositories/demo", response_model=RepositoryInfo, status_code=status.HTTP_200_OK)
 async def load_demo():
     try:
-        info = repo_svc.load_demo_repository()
+        info = await run_in_threadpool(repo_svc.load_demo_repository)
         return info
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -86,7 +111,7 @@ async def get_graph(repository_id: str):
         info = repo_svc.get_repository(repository_id)
         if info and info.is_demo:
             try:
-                repo_svc.load_demo_repository()
+                await run_in_threadpool(repo_svc.load_demo_repository)
             except Exception as e:
                 raise HTTPException(status_code=503, detail=f"Could not reload demo: {e}")
         else:
@@ -121,11 +146,11 @@ async def compute_impact(repository_id: str, request: ImpactRequest):
         info = repo_svc.get_repository(repository_id)
         if info and info.is_demo:
             try:
-                repo_svc.load_demo_repository()
+                await run_in_threadpool(repo_svc.load_demo_repository)
             except Exception:
                 pass
 
-    result = repo_svc.compute_impact_analysis(repository_id, request.file_id)
+    result = await run_in_threadpool(repo_svc.compute_impact_analysis, repository_id, request.file_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Repository or file not found")
     return result
@@ -137,11 +162,11 @@ async def get_insights(repository_id: str):
         info = repo_svc.get_repository(repository_id)
         if info and info.is_demo:
             try:
-                repo_svc.load_demo_repository()
+                await run_in_threadpool(repo_svc.load_demo_repository)
             except Exception:
                 pass
 
-    result = repo_svc.get_insights(repository_id)
+    result = await run_in_threadpool(repo_svc.get_insights, repository_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Repository not found or not analyzed")
     return result

@@ -15,7 +15,7 @@ PATCHPILOT is a **fully implemented, production-ready** dependency analysis plat
 
 ## 1. Project Structure
 
-**Root contents:** `.freebuff/`, `.git/`, `.kiro/`, `backend/`, `demo-repo/`, `Design/`, `frontend/`, `.env`, `.env.example`, `.gitignore`, `LICENSE`, `README.md`
+**Root contents:** `.git/`, `.kiro/`, `backend/`, `demo-repo/`, `Design/`, `frontend/`, `.env`, `.env.example`, `.gitignore`, `LICENSE`, `README.md`
 
 **Backend structure:**
 - `backend/app/` — application source (7 Python files)

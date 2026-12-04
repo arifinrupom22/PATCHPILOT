@@ -4,11 +4,10 @@ No external database required.
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sqlite3
-import time
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,7 +19,8 @@ from .scanner import scan_zip_archive, scan_directory
 from .graph import (
     build_graph, get_graph_data, find_circular_dependencies,
     compute_impact, compute_risk_score, find_path_to_changed,
-    get_architecture_insights,
+    get_architecture_insights, compute_betweenness_centrality,
+    get_cyclic_nodes,
 )
 from ..models.schemas import (
     FileInfo, GraphData, ImpactSummary, ImpactedFile,
@@ -32,8 +32,41 @@ logger = logging.getLogger(__name__)
 
 DB_PATH = Path(os.environ.get("PATCHPILOT_DB", "patchpilot.db"))
 
-# In-memory cache: repo_id -> (file_infos, graph, graph_data, cycles)
+# ---------------------------------------------------------------------------
+# In-memory cache
+# Each entry: repo_id -> {file_infos, graph, graph_data, cycles, centrality}
+#
+# Thread-safety contract:
+#   - Each repo_id has its own threading.Lock in _REPO_LOCKS.
+#   - process_zip_upload generates a fresh UUID on every call, so two concurrent
+#     uploads can never collide; no lock needed during the write phase there.
+#   - load_demo_repository uses a fixed repo_id ("demo-patchpilot"), so it
+#     acquires the per-id lock to prevent two threads from scanning the demo
+#     simultaneously and racing on the cache slot.
+#   - Reads (_CACHE[repo_id]["graph"] etc.) are safe once the slot is fully
+#     written, because Python dict[key] = value is atomic at the C level and
+#     the slot is only published after all computation is complete.
+#   - _REPO_LOCKS is itself a plain dict; modifications happen only in
+#     _get_or_create_lock which is called from the main thread or from within
+#     a per-repo lock, so there is no double-creation race.
+# ---------------------------------------------------------------------------
 _CACHE: Dict[str, dict] = {}
+
+# Per-repository threading locks (safe to use from run_in_threadpool).
+_REPO_LOCKS: Dict[str, threading.Lock] = {}
+_LOCKS_META_LOCK = threading.Lock()   # guards mutations to _REPO_LOCKS itself
+
+
+def _get_or_create_lock(repo_id: str) -> threading.Lock:
+    """Return (or create) the threading.Lock for a given repo_id.
+
+    Uses a meta-lock so that two threads creating a lock for the same id
+    simultaneously always get the same Lock object back.
+    """
+    with _LOCKS_META_LOCK:
+        if repo_id not in _REPO_LOCKS:
+            _REPO_LOCKS[repo_id] = threading.Lock()
+        return _REPO_LOCKS[repo_id]
 
 
 def _get_db() -> sqlite3.Connection:
@@ -132,13 +165,19 @@ def process_zip_upload(zip_bytes: bytes, filename: str) -> RepositoryInfo:
     G = build_graph(file_infos)
     graph_data = get_graph_data(G, file_infos)
     cycles = find_circular_dependencies(G)
+    # Compute centrality once here; reused for all /impact calls on this repo
+    centrality = compute_betweenness_centrality(G)
+    # Compute ALL cyclic nodes (not just representative paths) for accurate risk scoring
+    cyclic_nodes = get_cyclic_nodes(G)
 
-    # Cache
+    # Write to cache atomically — only after all computation succeeds
     _CACHE[repo_id] = {
         "file_infos": file_infos,
         "graph": G,
         "graph_data": graph_data,
         "cycles": cycles,
+        "centrality": centrality,
+        "cyclic_nodes": cyclic_nodes,
     }
 
     test_count = sum(1 for f in file_infos.values() if f.is_test)
@@ -162,53 +201,66 @@ def process_zip_upload(zip_bytes: bytes, filename: str) -> RepositoryInfo:
 
 
 def load_demo_repository() -> RepositoryInfo:
-    """Load the built-in demo repository from disk."""
-    # Check if already cached
-    conn = _get_db()
-    row = conn.execute("SELECT * FROM repositories WHERE is_demo = 1").fetchone()
-    conn.close()
+    """Load the built-in demo repository from disk.
 
-    if row and row["id"] in _CACHE:
-        return _repo_to_info(row)
-
-    demo_path = Path(__file__).parent.parent.parent.parent / "demo-repo"
-    if not demo_path.exists():
-        raise FileNotFoundError(f"Demo repository not found at {demo_path}")
-
+    Uses a per-id threading.Lock so that two threads cannot scan the demo
+    simultaneously and race on the shared "demo-patchpilot" cache slot.
+    """
     repo_id = "demo-patchpilot"
-    file_infos = scan_directory(str(demo_path))
-    if not file_infos:
-        raise ValueError("Demo repository scan returned no files.")
+    lock = _get_or_create_lock(repo_id)
 
-    G = build_graph(file_infos)
-    graph_data = get_graph_data(G, file_infos)
-    cycles = find_circular_dependencies(G)
+    with lock:
+        # Re-check inside the lock — another thread may have populated it
+        # while we were waiting.
+        conn = _get_db()
+        row = conn.execute("SELECT * FROM repositories WHERE is_demo = 1").fetchone()
+        conn.close()
 
-    _CACHE[repo_id] = {
-        "file_infos": file_infos,
-        "graph": G,
-        "graph_data": graph_data,
-        "cycles": cycles,
-    }
+        if row and repo_id in _CACHE:
+            return _repo_to_info(row)
 
-    test_count = sum(1 for f in file_infos.values() if f.is_test)
-    unique_dirs = len(set(str(Path(f.path).parent) for f in file_infos.values()))
+        demo_path = Path(__file__).parent.parent.parent.parent / "demo-repo"
+        if not demo_path.exists():
+            raise FileNotFoundError(f"Demo repository not found at {demo_path}")
 
-    info = RepositoryInfo(
-        id=repo_id,
-        name="patchpilot-demo",
-        branch="main",
-        scan_timestamp=datetime.now(timezone.utc).isoformat(),
-        total_files=len(file_infos),
-        total_modules=unique_dirs,
-        total_dependencies=len(graph_data.edges),
-        test_file_count=test_count,
-        circular_dependency_count=len(cycles),
-        is_demo=True,
-        source_type="demo",
-    )
-    _save_repository(info)
-    return info
+        file_infos = scan_directory(str(demo_path))
+        if not file_infos:
+            raise ValueError("Demo repository scan returned no files.")
+
+        G = build_graph(file_infos)
+        graph_data = get_graph_data(G, file_infos)
+        cycles = find_circular_dependencies(G)
+        centrality = compute_betweenness_centrality(G)
+        cyclic_nodes = get_cyclic_nodes(G)
+
+        # Write slot atomically after all computation succeeds
+        _CACHE[repo_id] = {
+            "file_infos": file_infos,
+            "graph": G,
+            "graph_data": graph_data,
+            "cycles": cycles,
+            "centrality": centrality,
+            "cyclic_nodes": cyclic_nodes,
+        }
+
+        test_count = sum(1 for f in file_infos.values() if f.is_test)
+        unique_dirs = len(set(str(Path(f.path).parent) for f in file_infos.values()))
+
+        info = RepositoryInfo(
+            id=repo_id,
+            name="patchpilot-demo",
+            branch="main",
+            scan_timestamp=datetime.now(timezone.utc).isoformat(),
+            total_files=len(file_infos),
+            total_modules=unique_dirs,
+            total_dependencies=len(graph_data.edges),
+            test_file_count=test_count,
+            circular_dependency_count=len(cycles),
+            is_demo=True,
+            source_type="demo",
+        )
+        _save_repository(info)
+        return info
 
 
 def get_graph(repo_id: str) -> Optional[GraphData]:
@@ -237,6 +289,8 @@ def compute_impact_analysis(repo_id: str, file_id: str) -> Optional[ImpactSummar
     G: nx.DiGraph = cache["graph"]
     file_infos: Dict[str, FileInfo] = cache["file_infos"]
     cycles = cache["cycles"]
+    centrality = cache.get("centrality", {})
+    cyclic_nodes = cache.get("cyclic_nodes")
 
     if file_id not in file_infos:
         return None
@@ -271,7 +325,9 @@ def compute_impact_analysis(repo_id: str, file_id: str) -> Optional[ImpactSummar
 
     # Compute risk
     score, explanation = compute_risk_score(
-        G, file_id, directly, transitively, related_test_ids, cycles
+        G, file_id, directly, transitively, related_test_ids, cycles,
+        centrality_cache=centrality,
+        cyclic_nodes=cyclic_nodes,
     )
     risk_level_map = {"Low": RiskLevel.low, "Medium": RiskLevel.medium, "High": RiskLevel.high, "Critical": RiskLevel.critical}
     if score < 20:

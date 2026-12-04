@@ -62,7 +62,7 @@ def test_upload_valid_zip():
     data = response.json()
     assert data["name"] == "myrepo"
     assert data["total_files"] >= 2
-    return data["id"]
+    assert "id" in data  # repo id is present but not returned to avoid pytest warning
 
 
 def test_upload_and_get_graph():

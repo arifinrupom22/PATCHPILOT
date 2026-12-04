@@ -66,8 +66,6 @@ htmlcov/
 
 # Keep .kiro tracked
 !.kiro/
-# Kiro / FreeBuff IDE metadata (not application code)
-.freebuff/
 
 # Backup files
 *.bak

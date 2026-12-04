@@ -4,7 +4,9 @@ import type {
   ImpactSummary, ArchitectureInsights, HealthResponse,
 } from '../types/api';
 
-const BASE = '/api';
+// In development Vite proxies /api to localhost:8000. On Render the frontend
+// is a separate static service, so VITE_API_BASE_URL points at the API service.
+const BASE = `${(import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')}/api`;
 
 const client = axios.create({
   baseURL: BASE,

@@ -21,6 +21,8 @@ export function TopNav() {
     { id: 'graph', label: 'Dependency Graph' },
     { id: 'inspector', label: 'File Inspector' },
     { id: 'impact', label: 'PR Impact' },
+    { id: 'insights', label: 'Insights' },
+    { id: 'report', label: 'Report' },
   ];
 
   const repoName = currentRepo ? `${currentRepo.name} · ${currentRepo.branch}` : 'patchpilot-demo · main';

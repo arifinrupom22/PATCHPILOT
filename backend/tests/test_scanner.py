@@ -7,7 +7,7 @@ import pytest
 from app.services.scanner import (
     extract_ts_imports, extract_ts_exports,
     extract_py_imports, extract_py_exports,
-    classify_category, resolve_import, scan_zip_archive,
+    classify_category, resolve_import, scan_zip_archive, scan_directory,
 )
 from app.models.schemas import ModuleCategory
 
@@ -472,3 +472,289 @@ class TestDuplicateFilenameResolution:
         assert login_form is not None
         assert "src/ui/Button.tsx" in login_form.imports, "Should resolve via full path, not basename"
         assert "src/components/Button.tsx" not in login_form.imports
+
+
+class TestPythonAbsoluteImportsInScan:
+    """Python absolute/nested-package imports must become dependency edges."""
+
+    def _make_zip(self, files):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for path, content in files.items():
+                zf.writestr(path, content)
+        return buf.getvalue()
+
+    def test_absolute_module_import_resolved(self):
+        zip_bytes = self._make_zip({
+            "src/main.py": "from src.utils import helper\n",
+            "src/utils.py": "def helper():\n    pass\n",
+        })
+        result = scan_zip_archive(zip_bytes)
+        main = result.get("src/main.py")
+        assert main is not None
+        assert "src/utils.py" in main.imports
+
+    def test_absolute_nested_package_import_resolved(self):
+        zip_bytes = self._make_zip({
+            "app/services/user_service.py": "from app.data.database import Database\n",
+            "app/data/database.py": "class Database:\n    pass\n",
+            "app/data/__init__.py": "",
+        })
+        result = scan_zip_archive(zip_bytes)
+        user_service = result.get("app/services/user_service.py")
+        assert user_service is not None
+        assert "app/data/database.py" in user_service.imports
+
+    def test_absolute_package_import_resolves_to_init(self):
+        zip_bytes = self._make_zip({
+            "main.py": "import mypackage\n",
+            "mypackage/__init__.py": "VALUE = 1\n",
+            "mypackage/module.py": "",
+        })
+        result = scan_zip_archive(zip_bytes)
+        main = result.get("main.py")
+        assert main is not None
+        assert "mypackage/__init__.py" in main.imports
+
+    def test_external_python_import_not_resolved(self):
+        zip_bytes = self._make_zip({
+            "main.py": "import os\nimport requests\nfrom .helpers import x\n",
+            "helpers.py": "x = 1\n",
+        })
+        result = scan_zip_archive(zip_bytes)
+        main = result.get("main.py")
+        assert main is not None
+        assert "os" not in main.imports
+        assert "requests" not in main.imports
+        assert "helpers.py" in main.imports
+
+    def test_absolute_import_never_matches_by_basename(self):
+        """An ambiguous absolute import must not guess a same-named file."""
+        zip_bytes = self._make_zip({
+            "src/main.py": "from utils import helper\n",
+            "src/utils.py": "def helper():\n    pass\n",
+            "tests/utils.py": "def helper():\n    pass\n",
+        })
+        result = scan_zip_archive(zip_bytes)
+        main = result.get("src/main.py")
+        assert main is not None
+        assert main.imports == []
+
+    def test_scan_directory_absolute_python_import(self, tmp_path):
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (tmp_path / "pkg" / "base.py").write_text("class Base:\n    pass\n", encoding="utf-8")
+        (tmp_path / "pkg" / "child.py").write_text(
+            "from pkg.base import Base\n", encoding="utf-8"
+        )
+        result = scan_directory(str(tmp_path))
+        child = result.get("pkg/child.py")
+        assert child is not None
+        assert "pkg/base.py" in child.imports
+
+
+# ---------------------------------------------------------------------------
+# Stage 3.3 — classification accuracy and .js specifier resolution
+# ---------------------------------------------------------------------------
+
+
+class TestCategoryClassificationAccuracy:
+    """Regression tests for the six audit misclassifications (B1–B5)."""
+
+    def test_user_repository_not_hook(self):
+        """B1: ^use[A-Z] must not match 'User...' filenames."""
+        cat = classify_category("UserRepository.py", "app/UserRepository.py")
+        assert cat == ModuleCategory.repository
+
+    def test_user_input_not_hook(self):
+        """B1: 'userInput' must not be a hook."""
+        cat = classify_category("userInput.ts", "src/utils/userInput.ts")
+        assert cat != ModuleCategory.hook
+        # It is a plain utility input module
+        assert cat == ModuleCategory.utility
+
+    def test_used_state_not_hook(self):
+        """B1: any 'Use...' word must not be a hook."""
+        cat = classify_category("UsedTokens.ts", "src/UsedTokens.ts")
+        assert cat != ModuleCategory.hook
+
+    def test_list_service_is_service_not_component(self):
+        """B4: the fragment 'list' inside 'listService' must not trigger Component."""
+        cat = classify_category("listService.ts", "src/services/listService.ts")
+        assert cat == ModuleCategory.service
+
+    def test_list_service_without_service_dir_is_still_service(self):
+        """B4 + suffix: 'listService' classifies via the Service suffix."""
+        cat = classify_category("listService.ts", "src/listService.ts")
+        assert cat == ModuleCategory.service
+
+    def test_interface_service_is_model(self):
+        """B5: I-prefixed TS interfaces are Model, not Service."""
+        cat = classify_category("IUserService.ts", "src/interfaces/IUserService.ts")
+        assert cat == ModuleCategory.model
+
+    def test_interface_prefix_anywhere(self):
+        """B5: the I-prefix rule applies without the interfaces/ dir."""
+        cat = classify_category("IApiClient.ts", "src/IApiClient.ts")
+        assert cat == ModuleCategory.model
+
+    def test_tests_directory_is_test_context(self):
+        """B3: files inside tests/ are tests regardless of filename."""
+        cat = classify_category("auth.py", "tests/auth.py")
+        assert cat == ModuleCategory.test
+
+    def test_underscore_tests_directory(self):
+        """B3: __tests__/ directory is test context."""
+        cat = classify_category("helper.ts", "__tests__/helper.ts")
+        assert cat == ModuleCategory.test
+
+    def test_user_spec_py_is_test(self):
+        """Explicit spec naming: 'userSpec.py' is a test."""
+        cat = classify_category("userSpec.py", "src/userSpec.py")
+        assert cat == ModuleCategory.test
+
+    def test_spec_ts_is_test(self):
+        """Explicit .spec. naming remains detected."""
+        cat = classify_category("auth.spec.ts", "src/auth.spec.ts")
+        assert cat == ModuleCategory.test
+
+    # --- positive controls that must remain correct ---
+
+    def test_genuine_hook(self):
+        cat = classify_category("useAuth.ts", "src/hooks/useAuth.ts")
+        assert cat == ModuleCategory.hook
+
+    def test_genuine_hook_outside_hooks_dir(self):
+        cat = classify_category("useAuth.ts", "src/useAuth.ts")
+        assert cat == ModuleCategory.hook
+
+    def test_genuine_component(self):
+        cat = classify_category("LoginForm.tsx", "src/components/LoginForm.tsx")
+        assert cat == ModuleCategory.component
+
+    def test_genuine_component_by_tsx_extension(self):
+        cat = classify_category("Dashboard.tsx", "src/Dashboard.tsx")
+        assert cat == ModuleCategory.component
+
+    def test_genuine_service(self):
+        cat = classify_category("AuthService.py", "src/services/AuthService.py")
+        assert cat == ModuleCategory.service
+
+    def test_genuine_service_by_suffix(self):
+        cat = classify_category("AuthService.py", "app/AuthService.py")
+        assert cat == ModuleCategory.service
+
+    def test_test_file_prefix(self):
+        cat = classify_category("test_auth.py", "tests/test_auth.py")
+        assert cat == ModuleCategory.test
+
+    def test_python_never_hook_or_component(self):
+        """B1: Python files skip TS-oriented heuristics entirely."""
+        for name in ("useAuth.py", "useForm.py", "UserComponent.py"):
+            cat = classify_category(name, f"src/{name}")
+            assert cat not in (ModuleCategory.hook, ModuleCategory.component), (
+                f"{name} classified {cat}"
+            )
+
+    def test_entry_index_ts(self):
+        cat = classify_category("index.ts", "src/index.ts")
+        assert cat == ModuleCategory.entry
+
+
+class TestJsSpecifierResolution:
+    """B2: .js/.mjs/.cjs specifiers may refer to TypeScript sources."""
+
+    def test_js_import_resolves_to_ts(self):
+        all_paths = {"src/app.ts", "src/utils.ts"}
+        result = resolve_import("./utils.js", "src/app.ts", all_paths)
+        assert result == "src/utils.ts"
+
+    def test_js_import_resolves_to_tsx(self):
+        all_paths = {"src/app.ts", "src/Comp.tsx"}
+        result = resolve_import("./Comp.js", "src/app.ts", all_paths)
+        assert result == "src/Comp.tsx"
+
+    def test_explicit_js_file_takes_precedence(self):
+        all_paths = {"src/app.ts", "src/utils.js", "src/utils.ts"}
+        result = resolve_import("./utils.js", "src/app.ts", all_paths)
+        assert result == "src/utils.js"
+
+    def test_mjs_resolves_to_ts(self):
+        all_paths = {"src/app.ts", "src/mod.ts"}
+        result = resolve_import("./mod.mjs", "src/app.ts", all_paths)
+        assert result == "src/mod.ts"
+
+    def test_cjs_resolves_to_ts(self):
+        all_paths = {"src/app.ts", "src/config.ts"}
+        result = resolve_import("./config.cjs", "src/app.ts", all_paths)
+        assert result == "src/config.ts"
+
+    def test_js_specifier_via_alias(self):
+        all_paths = {"src/app.ts", "src/x.ts"}
+        result = resolve_import("@/x.js", "src/app.ts", all_paths, aliases={"@/": "src/"})
+        assert result == "src/x.ts"
+
+    def test_js_specifier_no_source_returns_none(self):
+        all_paths = {"src/app.ts"}
+        result = resolve_import("./missing.js", "src/app.ts", all_paths)
+        assert result is None
+
+    def test_plain_ts_resolution_preserved(self):
+        all_paths = {"src/app.ts", "src/utils.ts"}
+        result = resolve_import("./utils", "src/app.ts", all_paths)
+        assert result == "src/utils.ts"
+
+    def test_index_resolution_preserved(self):
+        all_paths = {"src/app.ts", "src/utils/index.ts"}
+        result = resolve_import("./utils", "src/app.ts", all_paths)
+        assert result == "src/utils/index.ts"
+
+
+class TestJsSpecifierEndToEnd:
+    """B2 end-to-end: .js specifiers create dependency edges without duplicates."""
+
+    def _make_zip(self, files):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for path, content in files.items():
+                zf.writestr(path, content)
+        return buf.getvalue()
+
+    def test_js_specifier_creates_graph_edge(self):
+        from app.services.graph import build_graph
+        zip_bytes = self._make_zip({
+            "src/app.ts": "import { x } from './utils.js';",
+            "src/utils.ts": "export const x = 1;",
+        })
+        scanned = scan_zip_archive(zip_bytes)
+        app = scanned.get("src/app.ts")
+        assert app is not None
+        assert "src/utils.ts" in app.imports, "js specifier should resolve to ts"
+        G = build_graph(scanned)
+        assert G.has_edge("src/app.ts", "src/utils.ts")
+
+    def test_no_duplicate_edges_mixed_specifiers(self):
+        """Importing the same module via two spellings yields one edge."""
+        from app.services.graph import build_graph
+        zip_bytes = self._make_zip({
+            "src/app.ts": "import { a } from './utils.js';\nimport { b } from './utils';",
+            "src/utils.ts": "export const a = 1;\nexport const b = 2;",
+        })
+        scanned = scan_zip_archive(zip_bytes)
+        app = scanned["src/app.ts"]
+        # The two import spellings resolve to the same target exactly once each
+        assert app.imports.count("src/utils.ts") == 2  # two statements, both resolved
+        G = build_graph(scanned)
+        # DiGraph cannot hold duplicate edges — one edge only
+        assert G.number_of_edges("src/app.ts", "src/utils.ts") == 1
+
+    def test_explicit_js_file_end_to_end(self):
+        """A real .js file in the archive is imported and preferred."""
+        zip_bytes = self._make_zip({
+            "src/app.ts": "import { y } from './legacy.js';",
+            "src/legacy.js": "export const y = 2;",
+        })
+        scanned = scan_zip_archive(zip_bytes)
+        app = scanned.get("src/app.ts")
+        assert app is not None
+        assert "src/legacy.js" in app.imports

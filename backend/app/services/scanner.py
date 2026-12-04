@@ -2,6 +2,15 @@
 Repository scanner: extracts files, parses imports, classifies modules.
 Supports .ts, .tsx, .js, .jsx, .py files.
 Never executes uploaded code.
+
+Upload limits (all configurable via environment variables):
+  PATCHPILOT_MAX_UPLOAD_BODY       - raw HTTP body before ZIP parsing (bytes, default 50 MB)
+  PATCHPILOT_MAX_ARCHIVE_SIZE      - compressed ZIP size (bytes, default 100 MB)
+  PATCHPILOT_MAX_TOTAL_UNCOMPRESSED- sum of all uncompressed entry sizes (bytes, default 500 MB)
+  PATCHPILOT_MAX_FILE_SIZE         - single uncompressed file (bytes, default 2 MB)
+  PATCHPILOT_MAX_FILE_COUNT        - source files after exclusion (count, default 2000)
+  PATCHPILOT_MAX_ZIP_ENTRIES       - raw ZIP directory entries before filtering (count, default 50000)
+  PATCHPILOT_MAX_COMPRESSION_RATIO - compressed/uncompressed ratio per entry (default 100)
 """
 from __future__ import annotations
 
@@ -26,9 +35,26 @@ EXCLUDED_DIRS: Set[str] = {
     ".idea", ".vscode",
 }
 
-MAX_FILE_SIZE = 2 * 1024 * 1024   # 2 MB per file
-MAX_FILE_COUNT = 2000
-MAX_ARCHIVE_SIZE = 100 * 1024 * 1024  # 100 MB
+# ---------------------------------------------------------------------------
+# Upload limits — read from environment variables with safe defaults.
+# All integer env vars are clamped to their documented minimum so that a
+# misconfigured environment cannot accidentally open the door to abuse.
+# ---------------------------------------------------------------------------
+
+def _int_env(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, default)))
+    except (ValueError, TypeError):
+        return default
+
+
+MAX_UPLOAD_BODY: int        = _int_env("PATCHPILOT_MAX_UPLOAD_BODY",        50  * 1024 * 1024, 1024)
+MAX_ARCHIVE_SIZE: int       = _int_env("PATCHPILOT_MAX_ARCHIVE_SIZE",       100 * 1024 * 1024, 1024)
+MAX_TOTAL_UNCOMPRESSED: int = _int_env("PATCHPILOT_MAX_TOTAL_UNCOMPRESSED", 500 * 1024 * 1024, 1024)
+MAX_FILE_SIZE: int          = _int_env("PATCHPILOT_MAX_FILE_SIZE",          2   * 1024 * 1024, 1024)
+MAX_FILE_COUNT: int         = _int_env("PATCHPILOT_MAX_FILE_COUNT",         2000,               1)
+MAX_ZIP_ENTRIES: int        = _int_env("PATCHPILOT_MAX_ZIP_ENTRIES",        50_000,             1)
+MAX_COMPRESSION_RATIO: int  = _int_env("PATCHPILOT_MAX_COMPRESSION_RATIO",  100,                2)
 
 
 # ---- TypeScript/JavaScript import extraction (regex-based, safe) ----
@@ -123,49 +149,148 @@ EXTENSION_TO_TYPE: Dict[str, FileType] = {
     ".py": FileType.python,
 }
 
-TEST_PATTERNS = re.compile(
-    r"(\.test\.|\.spec\.|_test\.|test_|spec_|__tests?__)",
+# Test detection: explicit naming patterns on the FILENAME, plus known
+# test DIRECTORY names (checked on path segments). Applied with highest
+# priority so a test file is never misclassified.
+TEST_FILENAME_RE = re.compile(
+    r"(^test_|_test\.|\.test\.|\.spec\.|^spec_|_spec\.|spec\.py$)",
     re.IGNORECASE,
 )
-COMPONENT_PATTERNS = re.compile(r"(component|page|view|screen|widget|card|modal|dialog|form|button|input|table|list|panel)", re.IGNORECASE)
-SERVICE_PATTERNS = re.compile(r"(service|provider|manager|handler|processor)", re.IGNORECASE)
-HOOK_PATTERNS = re.compile(r"^use[A-Z]|/hooks?/", re.IGNORECASE)
-API_PATTERNS = re.compile(r"(client|endpoint|route|router|api|request|fetcher|graphql)", re.IGNORECASE)
-UTILITY_PATTERNS = re.compile(r"(util|helper|format|parse|transform|convert|config|constant|common|shared|lib|tool)", re.IGNORECASE)
-MODEL_PATTERNS = re.compile(r"(model|schema|type|interface|entity|dto|struct)", re.IGNORECASE)
-REPO_PATTERNS = re.compile(r"(repository|repo|store|dao|storage)", re.IGNORECASE)
-CONTROLLER_PATTERNS = re.compile(r"(controller|handler|middleware|resolver|dispatcher)", re.IGNORECASE)
-DATA_PATTERNS = re.compile(r"(database|db|migration|seed|fixture|data)", re.IGNORECASE)
-ENTRY_FILES = {"main.ts", "main.tsx", "main.js", "index.ts", "index.tsx", "app.ts", "app.tsx", "app.js", "main.py", "run.py", "server.py"}
+TEST_DIR_NAMES = {"tests", "test", "__tests__", "__test__", "spec", "specs"}
+
+# Hook detection: applies ONLY to the bare filename (not combined with
+# path), and only for TS/TSX/JS/JSX files. The ^use[A-Z] prefix with a
+# word boundary prevents "UserRepository" / "userInput" false positives.
+HOOK_FILENAME_RE = re.compile(r"^use[A-Z]\w*\.tsx?$")
+
+# Component detection: filename-level strong signals only. Bare fragments
+# such as "list" or "input" as substrings of longer words must NOT match.
+COMPONENT_FILENAME_RE = re.compile(
+    r"^(Component|App|Page|View|Screen|Widget|Card|Modal|Dialog|Form|Button|"
+    r"Input|Table|List|Panel|Layout|Header|Footer|Sidebar|Nav|Menu)\b",
+)
+COMPONENT_PATH_RE = re.compile(r"/(components?|pages|views|screens|ui)/")
+
+# Directory-segment based classification. These check whole path segments,
+# not substrings, so "listService.ts" cannot match via the "list" fragment.
+SERVICE_DIR_RE = re.compile(r"/(services?|providers?)/")
+REPO_DIR_RE = re.compile(r"/(repositories?|repo|stores?|dao)/")
+MODEL_DIR_RE = re.compile(r"/(models?|schemas?|entities?|dtos?|interfaces?)/")
+CONTROLLER_DIR_RE = re.compile(r"/(controllers?|handlers?|middleware|resolvers?)/")
+API_DIR_RE = re.compile(r"/(api|endpoints?|routes?|routers?)/")
+DATA_DIR_RE = re.compile(r"/(databases?|db|migrations?|seeds?|fixtures?)/")
+UTIL_DIR_RE = re.compile(r"/(utils?|helpers?|shared|lib|common)/")
+HOOK_DIR_RE = re.compile(r"/hooks?/")
+
+# Filename suffix signals (checked as true suffixes before the extension).
+# Case-insensitive: "utils" and "Utils" both match, but the tokens are long
+# enough that accidental matches inside other words are not possible since
+# they are anchored at the end of the stem.
+SERVICE_SUFFIX_RE = re.compile(r"(Service|Provider|Manager|Processor)$", re.IGNORECASE)
+REPO_SUFFIX_RE = re.compile(r"(Repository|Repo|Store|Dao|Storage)$", re.IGNORECASE)
+CONTROLLER_SUFFIX_RE = re.compile(r"(Controller|Middleware|Resolver|Dispatcher)$", re.IGNORECASE)
+API_SUFFIX_RE = re.compile(r"(Client|Endpoint|Router|Fetcher)$", re.IGNORECASE)
+MODEL_SUFFIX_RE = re.compile(r"(Model|Schema|Entity|Dto)$", re.IGNORECASE)
+UTIL_SUFFIX_RE = re.compile(r"(Util|Utils|Helper|Helpers|Formatter|Parser|Converter|Config|Constants?)$", re.IGNORECASE)
+DATA_SUFFIX_RE = re.compile(r"(Database|Migration|Seed|Fixture)$", re.IGNORECASE)
+
+ENTRY_FILES = {"main.ts", "main.tsx", "main.js", "index.ts", "index.tsx",
+               "app.ts", "app.tsx", "app.js", "main.py", "run.py", "server.py",
+               "index.js", "conftest.py"}
+
+
+def _name_stem(name: str) -> str:
+    """Filename without extension, preserving the original case."""
+    idx = name.rfind(".")
+    return name[:idx] if idx > 0 else name
+
+
+def _path_segments(path: str) -> List[str]:
+    """Return non-empty, normalised path segments."""
+    return [seg for seg in path.replace("\\", "/").split("/") if seg]
+
+
+def _has_segment(segments: List[str], names: Set[str]) -> bool:
+    return any(seg.lower() in names for seg in segments)
 
 
 def classify_category(name: str, path: str) -> ModuleCategory:
-    lower_name = name.lower()
-    lower_path = path.lower()
-    combined = lower_name + " " + lower_path
+    """
+    Classify a module into a category using a deterministic priority chain.
 
-    if TEST_PATTERNS.search(combined):
+    Priority (highest wins):
+      1. Test context: file in a known test directory, or explicit test naming.
+      2. Entry point: known entry filenames.
+      3. Extension context: .tsx/.jsx default to Component; .py skips all
+         TS-oriented heuristics (hooks/components).
+      4. Strong filename patterns: hook prefix (^use[A-Z] on the bare
+         filename), component prefix, applied only when the extension matches.
+      5. Directory-segment patterns: services/, repositories/, models/, etc.
+      6. Filename-suffix patterns: ...Service, ...Repository, ...Controller.
+      7. Fallback: Unknown.
+    """
+    stem = _name_stem(name)
+    ext = name[name.rfind("."):] if "." in name else ""
+    ext_lower = ext.lower()
+    is_python = ext_lower == ".py"
+    segments = _path_segments(path)
+    path_norm = "/" + "/".join(segments) + "/" if segments else "/"
+
+    # 1. Test context — highest priority for both languages
+    if TEST_FILENAME_RE.search(name) or _has_segment(segments, TEST_DIR_NAMES):
         return ModuleCategory.test
-    if lower_name in ENTRY_FILES:
+
+    # 2. Entry point
+    if name.lower() in ENTRY_FILES:
         return ModuleCategory.entry
-    if HOOK_PATTERNS.search(combined):
-        return ModuleCategory.hook
-    if COMPONENT_PATTERNS.search(combined):
-        return ModuleCategory.component
-    if CONTROLLER_PATTERNS.search(combined):
-        return ModuleCategory.controller
-    if REPO_PATTERNS.search(combined):
-        return ModuleCategory.repository
-    if SERVICE_PATTERNS.search(combined):
+
+    # 3-4. TS-only heuristics: hooks and components
+    if not is_python:
+        if HOOK_FILENAME_RE.match(name) or HOOK_DIR_RE.search(path_norm):
+            return ModuleCategory.hook
+        if (COMPONENT_FILENAME_RE.match(name)
+                or COMPONENT_PATH_RE.search(path_norm)
+                or ext_lower in (".tsx", ".jsx")):
+            return ModuleCategory.component
+
+    # 5. Directory-segment classification (all languages)
+    if SERVICE_DIR_RE.search(path_norm):
         return ModuleCategory.service
-    if API_PATTERNS.search(combined):
-        return ModuleCategory.api
-    if DATA_PATTERNS.search(combined):
-        return ModuleCategory.data
-    if MODEL_PATTERNS.search(combined):
+    if REPO_DIR_RE.search(path_norm):
+        return ModuleCategory.repository
+    if CONTROLLER_DIR_RE.search(path_norm):
+        return ModuleCategory.controller
+    if MODEL_DIR_RE.search(path_norm):
         return ModuleCategory.model
-    if UTILITY_PATTERNS.search(combined):
+    if API_DIR_RE.search(path_norm):
+        return ModuleCategory.api
+    if DATA_DIR_RE.search(path_norm):
+        return ModuleCategory.data
+    if UTIL_DIR_RE.search(path_norm):
         return ModuleCategory.utility
+
+    # 6. Filename-suffix classification (strong suffixes only)
+    # TypeScript interface convention: I-Prefixed names (IUserService,
+    # IApiClient) are interfaces/types, not services or clients.
+    if (not is_python and len(stem) > 1 and stem[0] == "I"
+            and stem[1].isupper()):
+        return ModuleCategory.model
+    if SERVICE_SUFFIX_RE.search(stem):
+        return ModuleCategory.service
+    if REPO_SUFFIX_RE.search(stem):
+        return ModuleCategory.repository
+    if CONTROLLER_SUFFIX_RE.search(stem):
+        return ModuleCategory.controller
+    if API_SUFFIX_RE.search(stem):
+        return ModuleCategory.api
+    if MODEL_SUFFIX_RE.search(stem):
+        return ModuleCategory.model
+    if DATA_SUFFIX_RE.search(stem):
+        return ModuleCategory.data
+    if UTIL_SUFFIX_RE.search(stem):
+        return ModuleCategory.utility
+
+    # 7. Fallback
     return ModuleCategory.unknown
 
 
@@ -371,6 +496,10 @@ def resolve_import(
     extensions = [".ts", ".tsx", ".js", ".jsx", ".py", ""]
     index_names = ["index.ts", "index.tsx", "index.js", "index.jsx", "__init__.py"]
 
+    # Node16/bundler convention: a ".js" specifier may refer to a ".ts" or
+    # ".tsx" source (TS emits .js). ".mjs"/".cjs" map to ".ts" analogously.
+    _JS_SPECIFIER_RE = re.compile(r"\.(js|mjs|cjs)$")
+
     def _try_path(candidate_base_norm: str) -> Optional[str]:
         """Try candidate path with extensions and index fallbacks."""
         for ext in extensions:
@@ -381,6 +510,21 @@ def resolve_import(
             full = candidate_base_norm.rstrip("/") + "/" + idx
             if full in all_paths_norm:
                 return norm_to_orig[full]
+
+        # TypeScript fallback: an explicit ".js"/".mjs"/".cjs" specifier with
+        # no matching file of that name may refer to a ".ts"/".tsx"/".jsx"
+        # source. The direct (explicit) file check above already ran and
+        # took precedence, so this only fires when no .js file exists.
+        m = _JS_SPECIFIER_RE.search(candidate_base_norm)
+        if m:
+            stripped = candidate_base_norm[: candidate_base_norm.rfind(".")]
+            for ext in (".ts", ".tsx", ".jsx"):
+                if stripped + ext in all_paths_norm:
+                    return norm_to_orig[stripped + ext]
+            for idx in ("index.ts", "index.tsx"):
+                full = stripped.rstrip("/") + "/" + idx
+                if full in all_paths_norm:
+                    return norm_to_orig[full]
         return None
 
     # --- Relative import ---
@@ -455,34 +599,156 @@ def resolve_import(
 
 # ---- ZIP scanner ----
 
+# External-attribute bits for Unix symlinks stored in ZIP archives
+_UNIX_SYMLINK_ATTR = 0xA000_0000
+
+# Reject Windows absolute paths and device paths: C:\, \\server\, etc.
+_WINDOWS_ABS_RE = re.compile(r"""^(?:[A-Za-z]:[/\\]|\\\\|//)""")
+
+
+class _EntryTooLargeError(Exception):
+    """Raised when a ZIP entry exceeds the per-file decompressed byte limit."""
+
+
+def _read_entry_bounded(zf: zipfile.ZipFile, entry: zipfile.ZipInfo, max_bytes: int) -> bytes:
+    """
+    Read a ZIP entry in chunks, counting actual decompressed bytes.
+
+    Raises _EntryTooLargeError if the entry decompresses to more than max_bytes.
+    This is the definitive defence against metadata-lying ZIP bombs at the
+    per-entry level: we never decompress more than max_bytes for a single file,
+    regardless of what entry.file_size says.
+
+    Raises zipfile.BadZipFile or other IO exceptions on corrupt data.
+    """
+    _CHUNK = 64 * 1024  # 64 KB read chunks
+    buf = io.BytesIO()
+    total = 0
+    with zf.open(entry) as fh:
+        while True:
+            chunk = fh.read(_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise _EntryTooLargeError(
+                    f"Entry {entry.filename!r} decompresses to more than {max_bytes} bytes"
+                )
+            buf.write(chunk)
+    return buf.getvalue()
+
+
+def _is_path_safe(entry_path: str) -> bool:
+    """
+    Return True only when ``entry_path`` is a safe relative POSIX path.
+
+    Rejects:
+    - Absolute POSIX paths starting with "/"
+    - Windows absolute paths ("C:\\", "\\\\server")
+    - Any path component that is ".." (parent traversal)
+    - Null bytes embedded in the path
+    - Paths whose normalised form begins with ".."
+    """
+    if "\x00" in entry_path:
+        return False
+    if entry_path.startswith("/"):
+        return False
+    if _WINDOWS_ABS_RE.match(entry_path):
+        return False
+    # Normalise Windows separators for component checks
+    normalised = entry_path.replace("\\", "/")
+    components = normalised.split("/")
+    if ".." in components:
+        return False
+    # Double-check resolved path stays inside root
+    resolved = _normalize_posix_path(normalised)
+    if resolved.startswith(".."):
+        return False
+    return True
+
+
 def scan_zip_archive(zip_bytes: bytes) -> Dict[str, FileInfo]:
     """
     Scan a ZIP archive and return a mapping of file_id -> FileInfo.
-    Security: validates paths, enforces size limits, never executes code.
+
+    Security enforced:
+    - Compressed archive size cap (MAX_ARCHIVE_SIZE)
+    - Total uncompressed size cap (MAX_TOTAL_UNCOMPRESSED) — ZIP-bomb defence
+    - Per-entry compression ratio cap (MAX_COMPRESSION_RATIO) — ratio defence
+    - Per-entry uncompressed size cap (MAX_FILE_SIZE)
+    - Total ZIP entry count cap (MAX_ZIP_ENTRIES)
+    - Source file count cap (MAX_FILE_COUNT)
+    - Path traversal (POSIX "..", absolute POSIX, Windows absolute)
+    - Windows path separator normalisation
+    - Symlink blocking (Unix external attributes)
+    - Never executes uploaded code
     """
     if len(zip_bytes) > MAX_ARCHIVE_SIZE:
-        raise ValueError(f"Archive exceeds maximum size of {MAX_ARCHIVE_SIZE // (1024*1024)} MB")
+        raise ValueError(
+            f"Archive exceeds the maximum compressed size of "
+            f"{MAX_ARCHIVE_SIZE // (1024 * 1024)} MB"
+        )
 
     file_infos: Dict[str, FileInfo] = {}
     raw_sources: Dict[str, str] = {}
 
     try:
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            # Collect the entries we can actually analyse first. The file-count
-            # limit applies to source files only: a normal repo zip carries
-            # thousands of node_modules/.git/build entries that we skip anyway,
-            # and counting them rejected valid uploads.
+            all_entries = zf.infolist()
+
+            # Guard against ZIP archives with absurdly large central directories
+            if len(all_entries) > MAX_ZIP_ENTRIES:
+                raise ValueError(
+                    f"Archive contains {len(all_entries)} entries, "
+                    f"exceeding the limit of {MAX_ZIP_ENTRIES}."
+                )
+
             candidates: List[zipfile.ZipInfo] = []
             tsconfig_entries: List[zipfile.ZipInfo] = []
-            for entry in zf.infolist():
+            total_uncompressed = 0
+
+            for entry in all_entries:
                 if entry.is_dir():
                     continue
 
-                # Security: reject absolute paths or path traversal
-                entry_path = entry.filename
-                if entry_path.startswith("/") or ".." in entry_path.split("/"):
-                    logger.warning(f"Skipping suspicious path: {entry_path}")
+                # --- Symlink check (Unix external attributes) ---
+                # The upper 16 bits of external_attr carry Unix mode bits.
+                unix_mode = (entry.external_attr >> 16) & 0xFFFF
+                if unix_mode and (unix_mode & 0xF000) == 0xA000:
+                    logger.warning(f"Skipping symlink entry: {entry.filename}")
                     continue
+
+                # --- Path safety ---
+                if not _is_path_safe(entry.filename):
+                    logger.warning(f"Skipping unsafe path: {entry.filename!r}")
+                    continue
+
+                # Normalise Windows separators in the stored path
+                entry_path = entry.filename.replace("\\", "/")
+
+                # --- Per-entry compression ratio (ZIP-bomb defence) ---
+                # NOTE: compress_size and file_size come from ZIP metadata and are
+                # attacker-controlled.  We use them only as an early filter here;
+                # the definitive decompressed-byte count happens during the actual
+                # read below.
+                compressed_size = entry.compress_size
+                uncompressed_size = entry.file_size
+                if (compressed_size > 0 and uncompressed_size > 0 and
+                        uncompressed_size > compressed_size * MAX_COMPRESSION_RATIO):
+                    logger.warning(
+                        f"Skipping high-ratio entry ({uncompressed_size}/{compressed_size}): "
+                        f"{entry_path}"
+                    )
+                    continue
+
+                # --- Accumulate total uncompressed size from METADATA only as pre-filter ---
+                # Actual byte counting happens during the read phase below.
+                total_uncompressed += max(0, uncompressed_size)
+                if total_uncompressed > MAX_TOTAL_UNCOMPRESSED:
+                    raise ValueError(
+                        f"Archive total uncompressed size exceeds "
+                        f"{MAX_TOTAL_UNCOMPRESSED // (1024 * 1024)} MB"
+                    )
 
                 path = Path(entry_path)
                 parts = path.parts
@@ -491,18 +757,18 @@ def scan_zip_archive(zip_bytes: bytes) -> Dict[str, FileInfo]:
                 if any(part in EXCLUDED_DIRS for part in parts):
                     continue
 
-                # Collect tsconfig.json separately (not a source file, but needed for aliases)
+                # Collect tsconfig.json separately
                 if path.name == "tsconfig.json":
                     tsconfig_entries.append(entry)
                     continue
 
-                # Only process known source files
                 suffix = path.suffix.lower()
                 if suffix not in EXTENSION_TO_TYPE:
                     continue
 
-                if entry.file_size > MAX_FILE_SIZE:
-                    logger.warning(f"Skipping oversized file: {entry_path}")
+                # Metadata-based size check: skip files reported as huge without reading them
+                if uncompressed_size > MAX_FILE_SIZE:
+                    logger.warning(f"Skipping oversized file (metadata): {entry_path}")
                     continue
 
                 candidates.append(entry)
@@ -510,27 +776,42 @@ def scan_zip_archive(zip_bytes: bytes) -> Dict[str, FileInfo]:
             if len(candidates) > MAX_FILE_COUNT:
                 raise ValueError(
                     f"Archive has {len(candidates)} analysable source files, "
-                    f"more than the limit of {MAX_FILE_COUNT}. "
+                    f"exceeding the limit of {MAX_FILE_COUNT}. "
                     "Zip the project without node_modules, .git or build output."
                 )
 
-            # Read tsconfig files for alias resolution
+            # Read tsconfig files for alias resolution — with actual-byte cap
             for entry in tsconfig_entries:
+                entry_path = entry.filename.replace("\\", "/")
                 try:
-                    raw = zf.read(entry.filename)
-                    raw_sources[entry.filename] = raw.decode("utf-8", errors="replace")
+                    raw = _read_entry_bounded(zf, entry, MAX_FILE_SIZE)
+                    raw_sources[entry_path] = raw.decode("utf-8", errors="replace")
+                except _EntryTooLargeError:
+                    logger.warning(f"Skipping oversized tsconfig: {entry_path}")
                 except Exception as e:
-                    logger.warning(f"Cannot read {entry.filename}: {e}")
+                    logger.warning(f"Cannot read {entry_path}: {e}")
 
+            # Track actual total decompressed bytes during real reads
+            actual_total_bytes = 0
             for entry in candidates:
-                entry_path = entry.filename
+                entry_path = entry.filename.replace("\\", "/")
                 try:
-                    raw = zf.read(entry.filename)
-                    source = raw.decode("utf-8", errors="replace")
+                    raw = _read_entry_bounded(zf, entry, MAX_FILE_SIZE)
+                except _EntryTooLargeError:
+                    logger.warning(f"Skipping file exceeding actual size limit: {entry_path}")
+                    continue
                 except Exception as e:
                     logger.warning(f"Cannot read {entry_path}: {e}")
                     continue
 
+                actual_total_bytes += len(raw)
+                if actual_total_bytes > MAX_TOTAL_UNCOMPRESSED:
+                    raise ValueError(
+                        f"Archive total decompressed content exceeds "
+                        f"{MAX_TOTAL_UNCOMPRESSED // (1024 * 1024)} MB"
+                    )
+
+                source = raw.decode("utf-8", errors="replace")
                 raw_sources[entry_path] = source
 
     except zipfile.BadZipFile as e:
@@ -549,13 +830,11 @@ def scan_zip_archive(zip_bytes: bytes) -> Dict[str, FileInfo]:
         path = Path(file_path)
         suffix = path.suffix.lower()
         if suffix not in EXTENSION_TO_TYPE:
-            # Skip tsconfig.json and other non-source files
             continue
 
         name = path.name
         file_type = EXTENSION_TO_TYPE.get(suffix, FileType.unknown)
 
-        # Extract imports and exports based on file type
         if file_type == FileType.python:
             raw_imports = extract_py_imports(source)
             exports = extract_py_exports(source)
@@ -563,20 +842,18 @@ def scan_zip_archive(zip_bytes: bytes) -> Dict[str, FileInfo]:
             raw_imports = extract_ts_imports(source)
             exports = extract_ts_exports(source)
 
-        # Resolve imports to actual file paths
         resolved_imports: List[str] = []
         for imp in raw_imports:
             if imp.startswith("."):
                 resolved = resolve_import(imp, file_path, all_paths)
-                if resolved:
-                    resolved_imports.append(resolved)
-                # else: skip unresolved
+            elif file_type == FileType.python:
+                resolved = resolve_import(imp, file_path, all_paths)
             elif aliases:
-                # Attempt alias resolution
                 resolved = resolve_import(imp, file_path, all_paths, aliases)
-                if resolved:
-                    resolved_imports.append(resolved)
-            # else: skip external packages
+            else:
+                resolved = None
+            if resolved:
+                resolved_imports.append(resolved)
 
         category = classify_category(name, file_path)
         is_test = category == ModuleCategory.test
@@ -661,12 +938,15 @@ def scan_directory(directory: str) -> Dict[str, FileInfo]:
         for imp in raw_imports:
             if imp.startswith("."):
                 resolved = resolve_import(imp, rel_path, all_paths)
-                if resolved:
-                    resolved_imports.append(resolved)
+            elif file_type == FileType.python:
+                # Absolute Python package imports are repo-relative paths.
+                resolved = resolve_import(imp, rel_path, all_paths)
             elif aliases:
                 resolved = resolve_import(imp, rel_path, all_paths, aliases)
-                if resolved:
-                    resolved_imports.append(resolved)
+            else:
+                resolved = None
+            if resolved:
+                resolved_imports.append(resolved)
 
         category = classify_category(name, rel_path)
         is_test = category == ModuleCategory.test

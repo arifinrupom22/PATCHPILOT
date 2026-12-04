@@ -156,7 +156,7 @@ export function InspectorPage() {
             {selected.imports.length > 0 && (
               <section className="mb-6">
                 <h2 className="font-title font-semibold text-[14px] text-dark-on-surface mb-3 flex items-center gap-2">
-                  <ArrowDownLeft size={14} className="text-dark-outline" /> Imports ({selected.imports.length})
+                  <ArrowUpRight size={14} className="text-dark-outline" /> Imports ({selected.imports.length})
                 </h2>
                 <div className="space-y-1">
                   {selected.imports.map(imp => (
@@ -172,7 +172,7 @@ export function InspectorPage() {
             {selected.exports.length > 0 && (
               <section>
                 <h2 className="font-title font-semibold text-[14px] text-dark-on-surface mb-3 flex items-center gap-2">
-                  <ArrowUpRight size={14} className="text-dark-outline" /> Exports ({selected.exports.length})
+                  <ArrowDownLeft size={14} className="text-dark-outline" /> Exports ({selected.exports.length})
                 </h2>
                 <div className="flex flex-wrap gap-2">
                   {selected.exports.map(exp => (

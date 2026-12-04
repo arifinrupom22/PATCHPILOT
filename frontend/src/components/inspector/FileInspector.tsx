@@ -24,7 +24,7 @@ function FileTypeIcon({ fileType }: { fileType: string }) {
 
 export function FileInspector() {
   const {
-    selectedFileInfo, currentRepo,
+    selectedFileInfo, currentRepo, graphData,
     setImpactTarget, setImpactMode, setImpactSummary,
     setSelectedFileId, setActiveView, setLoading, setError,
     impactMode, impactSummary,
@@ -44,6 +44,12 @@ export function FileInspector() {
 
   const info = selectedFileInfo;
   const categoryColor = CATEGORY_COLORS[info.category] ?? '#4A4455';
+
+  // Imports are this file's OUTGOING dependencies (A imports B => edge A -> B).
+  // "Used by" is the incoming edge count, derived from the graph data.
+  const usedByCount = graphData
+    ? graphData.edges.filter(e => e.target === info.id).length
+    : 0;
 
   const impactStatus = impactMode && impactSummary ? (
     info.id === impactSummary.changed_file_id ? 'Changed File'
@@ -103,17 +109,17 @@ export function FileInspector() {
       <div className="grid grid-cols-2 gap-2 p-3 border-b border-dark-outline-variant/30 shrink-0">
         <div className="p-2 rounded-md bg-dark-surface-container border border-dark-outline-variant/30">
           <div className="font-label text-[11px] text-dark-outline mb-0.5 flex items-center gap-1">
-            <ArrowDownLeft size={10} /> Incoming
+            <ArrowUpRight size={10} /> Imports
           </div>
           <div className="font-mono text-[18px] text-dark-on-surface tabular-nums font-semibold">{info.imports.length}</div>
-          <div className="font-body text-[11px] text-dark-outline">imports</div>
+          <div className="font-body text-[11px] text-dark-outline">dependencies (outgoing)</div>
         </div>
         <div className="p-2 rounded-md bg-dark-surface-container border border-dark-outline-variant/30">
           <div className="font-label text-[11px] text-dark-outline mb-0.5 flex items-center gap-1">
-            <ArrowUpRight size={10} /> Outgoing
+            <ArrowDownLeft size={10} /> Used by
           </div>
-          <div className="font-mono text-[18px] text-dark-on-surface tabular-nums font-semibold">{info.exports.length}</div>
-          <div className="font-body text-[11px] text-dark-outline">exports</div>
+          <div className="font-mono text-[18px] text-dark-on-surface tabular-nums font-semibold">{usedByCount}</div>
+          <div className="font-body text-[11px] text-dark-outline">dependents (incoming)</div>
         </div>
         <div className="p-2 rounded-md bg-dark-surface-container border border-dark-outline-variant/30 col-span-2 flex justify-between">
           <div>
@@ -123,6 +129,10 @@ export function FileInspector() {
           <div>
             <div className="font-label text-[11px] text-dark-outline">Size</div>
             <div className="font-mono text-[13px] text-dark-on-surface">{(info.size_bytes / 1024).toFixed(1)} KB</div>
+          </div>
+          <div>
+            <div className="font-label text-[11px] text-dark-outline">Exports</div>
+            <div className="font-mono text-[13px] text-dark-on-surface">{info.exports.length}</div>
           </div>
           <div>
             <div className="font-label text-[11px] text-dark-outline">Test</div>
