@@ -64,3 +64,14 @@ app.add_middleware(
 )
 
 app.include_router(router, prefix="/api")
+
+
+@app.get("/", include_in_schema=False)
+async def root():
+    """Return a friendly landing response for the deployed API service."""
+    return {
+        "name": "PATCHPILOT API",
+        "status": "ok",
+        "health": "/api/health",
+        "docs": "/docs",
+    }
